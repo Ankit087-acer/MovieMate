@@ -53,6 +53,13 @@ app.set("io", io);
 // Import Middleware
 const logger = require('./middleware/logger');
 const errorHandler = require('./middleware/errorHandler');
+const performanceMonitor = require('./middleware/performanceMonitor');
+const {
+    apiRateLimiter,
+    tmdbRateLimiter,
+    authRateLimiter,
+    intelligenceRateLimiter
+} = require('./middleware/rateLimiter');
 
 // ✅ Import Routes (No SSR/EJS routes, NO FOLLOW)
 const commentRoutes = require('./routes/commentRoutes');
@@ -65,6 +72,8 @@ const movieListRoutes = require('./routes/movieListRoutes');
 // ❌ REMOVED: const followRoutes = require("./routes/followRoutes");
 const reportRoutes = require("./routes/reportRoutes");
 const intelligenceRoutes = require('./routes/intelligenceRoutes');
+const monitoringRoutes = require('./routes/monitoringRoutes');
+const watchPartyRoutes = require('./routes/watchPartyRoutes');
 const registerWatchParty = require('./socket/watchParty');
 
 // ❌ REMOVED: EJS view engine
@@ -84,6 +93,7 @@ app.use(session({
 
 // Middleware
 app.use(express.json());
+app.use(performanceMonitor);
 app.use(logger);
 app.use(cookieParser());
 app.use(cors({
@@ -145,11 +155,14 @@ io.on("connection", (socket) => {
 // ============================================================
 
 // ✅ API Routes (NO FOLLOW)
+app.use('/api', apiRateLimiter);
+app.use('/api/monitoring', monitoringRoutes);
+app.use('/api/watch-party', watchPartyRoutes);
 app.use('/api/admin', adminRoutes);
-app.use('/api/auth', authRoutes);
+app.use('/api/auth', authRateLimiter, authRoutes);
 app.use('/api/library', libraryRoutes);
-app.use('/api/tmdb', tmdbRoutes);
-app.use('/api/intelligence', intelligenceRoutes);
+app.use('/api/tmdb', tmdbRateLimiter, tmdbRoutes);
+app.use('/api/intelligence', intelligenceRateLimiter, intelligenceRoutes);
 app.use('/api/lists', movieListRoutes);
 // ❌ REMOVED: app.use("/api/follow", followRoutes);
 app.use("/api/reviews", reviewRoutes);
@@ -189,7 +202,9 @@ app.get('/', (req, res) => {
             reports: '/api/reports',
             reviews: '/api/reviews',
             lists: '/api/lists',
-            intelligence: '/api/intelligence'
+            intelligence: '/api/intelligence',
+            monitoring: '/api/monitoring',
+            watchParty: '/api/watch-party'
         }
     });
 });

@@ -1,15 +1,41 @@
 import { API_TOKEN } from "../apiToken";
 
 const BASE = "https://api.themoviedb.org/3";
+const isProduction = typeof window !== "undefined" &&
+  window.location.hostname !== "localhost" &&
+  window.location.hostname !== "127.0.0.1";
+const BACKEND_TMDB_BASE = isProduction
+  ? "https://moviemate-l4ts.onrender.com/api/tmdb"
+  : (import.meta.env.VITE_API_URL
+    ? `${import.meta.env.VITE_API_URL.replace(/\/$/, "")}/tmdb`
+    : "http://localhost:5000/api/tmdb");
 
 export async function request(path, params = {}) {
-  // Check if token exists
-  if (!API_TOKEN) {
-    console.error('❌ API_TOKEN is missing! Check your .env file');
-    throw new Error('API_TOKEN not configured');
+  const cleanPath = path.startsWith("/") ? path : `/${path}`;
+  const proxyUrl = new URL(BACKEND_TMDB_BASE + cleanPath);
+
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== "" && v !== "Default") {
+      proxyUrl.searchParams.set(k, v);
+    }
+  });
+
+  // Route through backend Redis-cached TMDB proxy first
+  try {
+    const proxyRes = await fetch(proxyUrl);
+    if (proxyRes.ok) {
+      return proxyRes.json();
+    }
+  } catch {
+    // Fallback to direct TMDB request if backend proxy is unavailable
   }
 
-  const url = new URL(BASE + path);
+  if (!API_TOKEN) {
+    console.error('❌ API_TOKEN is missing! Check your .env file');
+    throw new Error('TMDB service unavailable and API_TOKEN not configured');
+  }
+
+  const url = new URL(BASE + cleanPath);
 
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== "" && v !== "Default") {

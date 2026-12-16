@@ -287,6 +287,18 @@ export const searchMoviesSemantically = (query) =>
   getData(`intelligence/semantic-search?query=${encodeURIComponent(query)}`);
 
 // ============================================================
+// ✅ MONITORING & PERFORMANCE METRICS
+// ============================================================
+
+export const getPerformanceMetrics = async () => {
+  return getData('monitoring/metrics');
+};
+
+export const getSystemHealth = async () => {
+  return getData('monitoring/health');
+};
+
+// ============================================================
 // ✅ ANALYTICS
 // ============================================================
 
@@ -343,6 +355,9 @@ export default {
   deleteNote,
   getUserNotes,
   getRecommendations,
+  searchMoviesSemantically,
+  getPerformanceMetrics,
+  getSystemHealth,
   getAnalytics,
   submitReport
 };

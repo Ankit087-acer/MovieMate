@@ -1,36 +1,91 @@
+const crypto = require('crypto');
 const Library = require('../models/Library');
-const { scoreSemanticMatch } = require('../services/movieIntelligence');
+const Note = require('../models/Note');
+const Review = require('../models/Review');
+const { fetchTMDBWithCache } = require('../services/tmdbService');
+const { redisCache } = require('../services/redisCache');
+const { CURATED_MOVIES } = require('../data/curatedMovies');
+const { vectorStore } = require('../services/vectorStore');
+const {
+    semanticSearchMovies,
+    buildUserTasteProfile,
+    generateHybridRecommendations
+} = require('../services/movieIntelligence');
 
-const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
+const ML_SERVICE_TIMEOUT_MS = Number(process.env.ML_SERVICE_TIMEOUT_MS) || 4000;
 
 const fetchTMDB = async (path, params = {}) => {
-    if (!process.env.TMDB_API_TOKEN) {
-        const error = new Error('Movie search is not configured on the server.');
-        error.status = 503;
-        throw error;
+    const { data } = await fetchTMDBWithCache(path, params);
+    return data;
+};
+
+const callPythonMLService = async (endpoint, payload) => {
+    const baseUrl = process.env.ML_SERVICE_URL;
+    if (!baseUrl) return null;
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), ML_SERVICE_TIMEOUT_MS);
+    try {
+        const response = await fetch(`${baseUrl.replace(/\/$/, '')}${endpoint}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: controller.signal
+        });
+        if (!response.ok) return null;
+        return await response.json();
+    } catch {
+        return null;
+    } finally {
+        clearTimeout(timeout);
+    }
+};
+
+const loadCandidateCatalog = async (query = '') => {
+    const tmdbCalls = [
+        fetchTMDB('genre/movie/list'),
+        fetchTMDB('movie/popular', { page: 1 }),
+        fetchTMDB('movie/popular', { page: 2 }),
+        fetchTMDB('movie/top_rated', { page: 1 }),
+        fetchTMDB('trending/movie/week')
+    ];
+    if (query) {
+        tmdbCalls.unshift(fetchTMDB('search/movie', { query, include_adult: false, page: 1 }));
     }
 
-    const url = new URL(`${TMDB_BASE_URL}/${path}`);
-    Object.entries(params).forEach(([key, value]) => {
-        if (value !== undefined && value !== null && value !== '') {
-            url.searchParams.set(key, value);
-        }
-    });
+    const settled = await Promise.allSettled(tmdbCalls);
+    let idx = 0;
+    const searchResults = query ? (settled[idx++]?.value?.results || []) : [];
+    const genreList = settled[idx++]?.value?.genres || [];
+    const popular1 = settled[idx++]?.value?.results || [];
+    const popular2 = settled[idx++]?.value?.results || [];
+    const topRated = settled[idx++]?.value?.results || [];
+    const trending = settled[idx++]?.value?.results || [];
 
-    const response = await fetch(url, {
-        headers: {
-            accept: 'application/json',
-            Authorization: `Bearer ${process.env.TMDB_API_TOKEN}`
-        }
-    });
+    // Fallback genre map if TMDB is unreachable or unconfigured
+    const fallbackGenres = [
+        [28, 'Action'], [12, 'Adventure'], [16, 'Animation'], [35, 'Comedy'],
+        [80, 'Crime'], [99, 'Documentary'], [18, 'Drama'], [10751, 'Family'],
+        [14, 'Fantasy'], [36, 'History'], [27, 'Horror'], [10402, 'Music'],
+        [9648, 'Mystery'], [10749, 'Romance'], [878, 'Science Fiction'],
+        [53, 'Thriller'], [10752, 'War'], [37, 'Western']
+    ];
+    const genresById = new Map(genreList.length ? genreList.map((g) => [g.id, g.name]) : fallbackGenres);
 
-    if (!response.ok) {
-        const error = new Error(`Movie data provider returned ${response.status}.`);
-        error.status = response.status === 401 ? 503 : 502;
-        throw error;
+    const moviesById = new Map();
+    for (const movie of [...CURATED_MOVIES, ...searchResults, ...trending, ...topRated, ...popular1, ...popular2]) {
+        if (movie && movie.id && !movie.adult) {
+            const existing = moviesById.get(movie.id);
+            moviesById.set(movie.id, existing ? { ...movie, ...existing, keywords: existing.keywords || movie.keywords } : movie);
+        }
     }
 
-    return response.json();
+    const candidates = [...moviesById.values()];
+    vectorStore.upsertMovies(candidates, genresById);
+    // Optional pgvector sync (no-op unless PGVECTOR_ENABLED=true)
+    vectorStore.syncToPgVector(candidates, genresById).catch(() => {});
+
+    return { candidates, genresById };
 };
 
 const searchSemantically = async (req, res, next) => {
@@ -40,124 +95,201 @@ const searchSemantically = async (req, res, next) => {
             return res.status(400).json({ message: 'Search text must be between 3 and 200 characters.' });
         }
 
-        const [searchResults, popularFirst, popularSecond, genreResponse] = await Promise.all([
-            fetchTMDB('search/movie', { query, include_adult: false, page: 1 }),
-            fetchTMDB('movie/popular', { page: 1 }),
-            fetchTMDB('movie/popular', { page: 2 }),
-            fetchTMDB('genre/movie/list')
-        ]);
-        const genresById = new Map(genreResponse.genres.map((genre) => [genre.id, genre.name]));
-        const movies = new Map();
+        const cacheKey = `intel:semantic:${crypto.createHash('sha1').update(query.toLowerCase()).digest('hex')}`;
+        const cached = await redisCache.get(cacheKey);
+        if (cached) {
+            res.setHeader('X-Cache', 'HIT');
+            return res.json(cached);
+        }
 
-        [...(searchResults.results || []), ...(popularFirst.results || []), ...(popularSecond.results || [])]
-            .forEach((movie) => {
-                if (movie.id && !movie.adult) movies.set(movie.id, movie);
-            });
+        const { candidates, genresById } = await loadCandidateCatalog(query);
 
-        const results = [...movies.values()]
-            .map((movie) => {
-                const genres = (movie.genre_ids || []).map((id) => genresById.get(id)).filter(Boolean);
-                return {
-                    ...movie,
-                    year: (movie.release_date || '').slice(0, 4),
-                    poster: movie.poster_path
-                        ? `https://image.tmdb.org/t/p/w500${movie.poster_path}`
-                        : '',
-                    relevance: scoreSemanticMatch(query, movie, genres)
-                };
-            })
-            .filter((movie) => movie.relevance > 0)
-            .sort((a, b) => b.relevance - a.relevance || b.popularity - a.popularity)
-            .slice(0, 20);
+        // Try Python FastAPI FAISS/Scikit-learn microservice first when configured
+        const mlResponse = await callPythonMLService('/semantic-search', {
+            query,
+            limit: 20,
+            movies: candidates.map((m) => ({
+                ...m,
+                genres: (m.genre_ids || []).map((id) => genresById.get(id)).filter(Boolean)
+            }))
+        });
 
-        return res.json({ query, results });
+        const results = mlResponse && Array.isArray(mlResponse.results) && mlResponse.results.length > 0
+            ? mlResponse.results
+            : semanticSearchMovies(query, candidates, genresById, 20);
+
+        const payload = {
+            query,
+            engine: mlResponse ? 'fastapi-faiss' : 'vector-cosine',
+            results
+        };
+
+        await redisCache.set(cacheKey, payload, 300);
+        res.setHeader('X-Cache', 'MISS');
+        return res.json(payload);
     } catch (error) {
         return next(error);
     }
+};
+
+const gatherUserSignalsAndPeers = async (userId) => {
+    const [library, notes, reviews] = await Promise.all([
+        Library.find({
+            userId,
+            category: { $in: ['history', 'favorites', 'watchlist'] }
+        }).sort({ updatedAt: -1 }).limit(80).lean(),
+        Note.find({ userId }).sort({ updatedAt: -1 }).limit(50).lean(),
+        Review.find({ userId }).sort({ updatedAt: -1 }).limit(50).lean()
+    ]);
+
+    const seedMovieIds = [...new Set([
+        ...library.map((i) => Number(i.movieId)),
+        ...notes.map((i) => Number(i.mediaId)),
+        ...reviews.map((i) => Number(i.mediaId))
+    ])].slice(0, 15);
+
+    // Collaborative filtering: find peer users who also saved/favorited at least one of the user's seeds
+    const collaborativeCounts = new Map();
+    if (seedMovieIds.length > 0) {
+        const peerDocs = await Library.find({
+            userId: { $ne: userId },
+            movieId: { $in: seedMovieIds },
+            category: { $in: ['favorites', 'history'] }
+        }).select('userId').limit(100).lean();
+
+        const peerUserIds = [...new Set(peerDocs.map((d) => String(d.userId)))].slice(0, 30);
+        if (peerUserIds.length > 0) {
+            const peerMovies = await Library.find({
+                userId: { $in: peerUserIds },
+                category: { $in: ['favorites', 'history'] }
+            }).select('movieId category').limit(300).lean();
+
+            for (const pm of peerMovies) {
+                const mid = Number(pm.movieId);
+                if (!seedMovieIds.includes(mid)) {
+                    const weight = pm.category === 'favorites' ? 2 : 1;
+                    collaborativeCounts.set(mid, (collaborativeCounts.get(mid) || 0) + weight);
+                }
+            }
+        }
+    }
+
+    return { library, notes, reviews, seedMovieIds, collaborativeCounts };
+};
+
+const loadSeedDetails = async (seedMovieIds, candidates) => {
+    const candidateMap = new Map(candidates.map((m) => [Number(m.id), m]));
+    const seedDetails = new Map();
+
+    await Promise.all(
+        seedMovieIds.map(async (movieId) => {
+            if (candidateMap.has(movieId)) {
+                seedDetails.set(movieId, candidateMap.get(movieId));
+                return;
+            }
+            try {
+                const detail = await fetchTMDB(`movie/${movieId}`);
+                seedDetails.set(movieId, detail);
+            } catch {
+                // Skip unresolvable seed ID
+            }
+        })
+    );
+
+    return seedDetails;
 };
 
 const getRecommendations = async (req, res, next) => {
     try {
-        const library = await Library.find({
-            userId: req.user.id,
-            category: { $in: ['history', 'favorites', 'watchlist'] }
-        }).sort({ updatedAt: -1 }).limit(50).lean();
+        const cacheKey = `intel:recs:${req.user.id}`;
+        const cached = await redisCache.get(cacheKey);
+        if (cached) {
+            res.setHeader('X-Cache', 'HIT');
+            return res.json(cached);
+        }
 
-        const seenIds = new Set(library.map((item) => Number(item.movieId)));
-        const weightedSeeds = library.slice(0, 8).map((item) => ({
-            ...item,
-            weight: item.category === 'favorites' ? 3 : item.category === 'history' ? 2 : 1
-        }));
+        const [{ library, notes, reviews, seedMovieIds, collaborativeCounts }, { candidates, genresById }] =
+            await Promise.all([
+                gatherUserSignalsAndPeers(req.user.id),
+                loadCandidateCatalog()
+            ]);
 
-        const [genreResponse, popularResponse, seedDetails] = await Promise.all([
-            fetchTMDB('genre/movie/list'),
-            fetchTMDB('movie/popular', { page: 1 }),
-            Promise.all(weightedSeeds.map((seed) =>
-                fetchTMDB(`movie/${seed.movieId}`).catch((error) => {
-                    console.warn(`Could not load recommendation seed ${seed.movieId}: ${error.message}`);
-                    return null;
-                })
-            ))
-        ]);
-
-        const genresById = new Map(genreResponse.genres.map((genre) => [genre.id, genre.name]));
-        const genreWeights = new Map();
-        seedDetails.forEach((movie, index) => {
-            if (!movie) return;
-            const weight = weightedSeeds[index].weight;
-            (movie.genres || []).forEach(({ id }) => {
-                genreWeights.set(id, (genreWeights.get(id) || 0) + weight);
-            });
+        const seedDetails = await loadSeedDetails(seedMovieIds, candidates);
+        const userProfile = buildUserTasteProfile({
+            library,
+            notes,
+            reviews,
+            seedDetails,
+            genresById
         });
 
-        const genreTotal = [...genreWeights.values()].reduce((sum, weight) => sum + weight, 0);
-        const seedByGenre = new Map();
-        seedDetails.forEach((movie, index) => {
-            if (!movie) return;
-            (movie.genres || []).forEach(({ id }) => {
-                if (!seedByGenre.has(id)) {
-                    seedByGenre.set(id, { title: movie.title, category: weightedSeeds[index].category });
-                }
-            });
+        // Try Python FastAPI Scikit-learn recommender if configured
+        const mlResponse = await callPythonMLService('/recommendations', {
+            userId: String(req.user.id),
+            library,
+            notes,
+            reviews,
+            collaborativeCounts: Object.fromEntries(collaborativeCounts),
+            seedDetails: Object.fromEntries(seedDetails),
+            genres: Object.fromEntries(genresById),
+            candidates
         });
 
-        const recommendations = (popularResponse.results || [])
-            .filter((movie) => !seenIds.has(Number(movie.id)) && !movie.adult)
-            .map((movie) => {
-                const movieGenres = movie.genre_ids || [];
-                const overlapWeight = movieGenres.reduce((sum, id) => sum + (genreWeights.get(id) || 0), 0);
-                const genreMatch = genreTotal ? overlapWeight / genreTotal : 0;
-                const popularityScore = Math.min(Number(movie.popularity || 0) / 100, 1);
-                const ratingScore = Math.min(Number(movie.vote_average || 0) / 10, 1);
-                const matchScore = Math.round((genreMatch * 0.7 + ratingScore * 0.2 + popularityScore * 0.1) * 100);
-                const bestGenre = movieGenres
-                    .sort((a, b) => (genreWeights.get(b) || 0) - (genreWeights.get(a) || 0))[0];
-                const genreName = genresById.get(bestGenre);
-                const seed = seedByGenre.get(bestGenre);
-                let reason = 'A popular, highly rated pick to help us learn your taste.';
-                if (genreName && seed?.category === 'history') {
-                    reason = `Because you watched ${seed.title} and enjoy ${genreName} movies.`;
-                } else if (genreName && seed?.category === 'favorites') {
-                    reason = `Because you favorited ${seed.title} and enjoy ${genreName} movies.`;
-                } else if (genreName && seed) {
-                    reason = `Because ${seed.title} is in your watchlist and you enjoy ${genreName} movies.`;
-                } else if (genreName) {
-                    reason = `Because ${genreName} movies are among your interests.`;
-                }
+        const recommendations = mlResponse && Array.isArray(mlResponse.recommendations)
+            ? mlResponse.recommendations
+            : generateHybridRecommendations({
+                userProfile,
+                candidateMovies: candidates,
+                collaborativeCounts,
+                genresById,
+                limit: 20
+            });
 
-                return {
-                    ...movie,
-                    matchScore: Math.max(matchScore, genreTotal ? 0 : Math.round(ratingScore * 80)),
-                    reason
-                };
-            })
-            .sort((a, b) => b.matchScore - a.matchScore)
-            .slice(0, 20);
+        const payload = {
+            recommendations,
+            tasteProfile: mlResponse?.tasteProfile || {
+                topGenres: userProfile.topGenres,
+                topThemes: userProfile.topThemes,
+                tasteShift: userProfile.tasteShift
+            }
+        };
 
-        return res.json({ recommendations });
+        await redisCache.set(cacheKey, payload, 120);
+        res.setHeader('X-Cache', 'MISS');
+        return res.json(payload);
     } catch (error) {
         return next(error);
     }
 };
 
-module.exports = { searchSemantically, getRecommendations };
+const getTasteProfile = async (req, res, next) => {
+    try {
+        const [{ library, notes, reviews, seedMovieIds }, { candidates, genresById }] = await Promise.all([
+            gatherUserSignalsAndPeers(req.user.id),
+            loadCandidateCatalog()
+        ]);
+        const seedDetails = await loadSeedDetails(seedMovieIds, candidates);
+        const profile = buildUserTasteProfile({
+            library,
+            notes,
+            reviews,
+            seedDetails,
+            genresById
+        });
+
+        return res.json({
+            totalSignals: profile.signalsList.length,
+            topGenres: profile.topGenres,
+            topThemes: profile.topThemes,
+            tasteShift: profile.tasteShift
+        });
+    } catch (error) {
+        return next(error);
+    }
+};
+
+module.exports = {
+    searchSemantically,
+    getRecommendations,
+    getTasteProfile
+};

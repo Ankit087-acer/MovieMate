@@ -1,4 +1,5 @@
 const Library = require('../models/Library');
+const { redisCache } = require('../services/redisCache');
 
 // Get User Library
 const getLibrary = async (req, res, next) => {
@@ -65,10 +66,12 @@ const addToLibrary = async (req, res, next) => {
         console.log("Saved item:", newItem);
         const io = req.app.get('io');
 
-io.emit('activity', {
-  category,
-  title
-});
+        io.emit('activity', {
+            category,
+            title
+        });
+
+        await redisCache.del(`intel:recs:${req.user.id}`);
 
         res.status(201).json({
             message: "Added successfully!",
@@ -98,6 +101,8 @@ const updateLibrary = async (req, res, next) => {
             });
         }
 
+        await redisCache.del(`intel:recs:${req.user.id}`);
+
         res.status(200).json({
             message: "Updated successfully",
             item: updated
@@ -123,6 +128,8 @@ const removeFromLibrary = async (req, res, next) => {
                 message: "Item not found"
             });
         }
+
+        await redisCache.del(`intel:recs:${req.user.id}`);
 
         res.status(200).json({
             message: "Item removed successfully"
